@@ -84,8 +84,12 @@ with MyOS.launch(firmware, disk=disk, extra_args=args) as os:
 
 A profile counts; a trace keeps the order. `trace` boots the system, focuses
 the Editor, types one character and logs every call to the functions in
-`myprofiler/trace.py`'s `WATCH` until the Editor is idle again, with the
-interrupts and thread switches in between:
+`myprofiler/trace.py`'s `WATCH` until the Editor is idle again and the screen
+shows what it asked for, with the interrupts, thread switches and frames in
+between. It runs the system with `screen.next_frame` rather than DOM snapshots,
+which would run the automation thread in the guest. Next to the trace,
+`<name>.frames/` keeps the Editor's window and the taskbar as each frame
+showed them:
 
 ```bash
 make build

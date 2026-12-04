@@ -4,13 +4,18 @@ Boots the built system under `myemu --control-stdio` with the profiler on,
 waits for the desktop, focuses the Editor's text and starts a trace of the
 functions in WATCH. Then it types one character. The Editor's handlers mark
 the title changed and move the caret in the status line, and each of those
-goes to the UI server as a SET_TEXT request. The driver polls the DOM until it
-shows both, lets the Editor get its replies and go idle, and writes the trace.
-Timer interrupts land in the same stretch, so the trace also shows how the
-tick charges CPU time.
+goes to the UI server as a SET_TEXT request. The driver runs the system frame
+by frame until the Editor has its replies and has gone idle and a frame after
+the last request has reached the screen, writes the trace, and only then reads
+the DOM to check what the key did. Timer interrupts land in the same stretch,
+so the trace also shows how the tick charges CPU time. Each frame the system
+presents is in the trace too, and the Editor's window and its taskbar button
+are kept as that frame showed them, next to the trace in <name>.frames/.
 
-The guest runs only while a control request is served, so every wait here is
-a DOM snapshot. docs/formats.md describes the file this writes.
+The guest runs only while a control request is served. The waits here are
+`screen.next_frame`, which runs it to its next frame: a DOM snapshot would run
+the automation thread in the guest, which is not part of typing a key.
+docs/formats.md describes the file this writes.
 """
 
 from __future__ import annotations
@@ -30,7 +35,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
-from . import session
+from . import pictures, session
 from .mylinker import objformat
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -84,6 +89,12 @@ WATCH = {
         "scheduler.charge",
         "process.charge_time",
         "dom_widgets.dispatch_key_event",
+        "dom_text_edit.edit_key",         # the key changes the TextArea's text
+        "dom_text_edit.input_insert",
+        "dom.fire_change",                # and tells its owner: CHANGE
+        "dom_text_edit.report_caret",     # and where the caret is: CARET
+        "compositor.present_frame",       # paints what changed, then presents
+        "dom_render.render_scene",
         "app_events.forward_ui_event",
         "app_events.push",
         "ui_protocol.handle",
@@ -271,6 +282,7 @@ def copy_build(build: Path, run: Path) -> Path:
     return run
 
 
+
 def watch_list(programs: dict[str, Program]) -> list[tuple[Program, Function]]:
     return [(programs[program], programs[program].find(name))
             for program, names in WATCH.items() for name in names]
@@ -282,6 +294,37 @@ def node(snapshot, test_id: str = "", role: str = "", name: str = ""):
                 or (role and item.role == role and item.name == name)):
             return item
     return None
+
+
+# Pixels kept around the window, for its shadow.
+WINDOW_MARGIN = 16
+
+
+def picture_parts(snapshot) -> dict[str, list[int]]:
+    """The parts of the screen a frame is kept of, as [x, y, width, height]:
+    the Editor's window, and the taskbar as far across as the window reaches,
+    whose button for the window shows its title too."""
+    window = node(snapshot, role="window", name="Editor").bounds
+    right = window.x + window.width + WINDOW_MARGIN
+    parts = {"window": [window.x - WINDOW_MARGIN, window.y - WINDOW_MARGIN,
+                        window.width + 2 * WINDOW_MARGIN, window.height + 2 * WINDOW_MARGIN]}
+    bar = node(snapshot, role="toolbar", name="taskbar")
+    if bar:
+        box = bar.bounds
+        parts["taskbar"] = [box.x, box.y, min(box.width, right - box.x), box.height]
+    return parts
+
+
+def keep_pictures(frames: Path, count: int, parts: dict[str, list[int]], out: Path) -> None:
+    """Cuts each part out of before.png and frame-<n>.png in `frames` and
+    writes <part>-before.png and <part>-<n>.png to `out`."""
+    if out.exists():
+        shutil.rmtree(out)
+    for name in ["before", *range(count)]:
+        source = frames / ("before.png" if name == "before" else f"frame-{name}.png")
+        screen = pictures.read(source)
+        for part, (x, y, width, height) in parts.items():
+            pictures.write(pictures.crop(screen, x, y, width, height), out / f"{part}-{name}.png")
 
 
 class Follower:
@@ -323,6 +366,17 @@ class Follower:
                 idle_after = True
         return finished > 0 and open_requests <= 0 and idle_after
 
+    def painted(self) -> bool:
+        """Whether a frame reached the screen after the last UI request the
+        system carried out."""
+        handle = self.programs["kernel"].find("ui_protocol.handle").pc
+        handled = [i for i, event in enumerate(self.events)
+                   if event["kind"] == "exit" and event["space"] == 0 and event["pc"] == handle]
+        return bool(handled) and any(event["kind"] == "swap" for event in self.events[handled[-1] + 1:])
+
+    def settled(self) -> bool:
+        return self.editor_idle() and self.painted()
+
 
 def identify(space: dict, programs: dict[str, Program]) -> str:
     sample = bytes.fromhex(space["text_sample"])
@@ -361,37 +415,48 @@ def record(args, programs: dict[str, Program], run: Path) -> tuple[dict, dict]:
         old_text = node(before, test_id="editor-text").value
         old_position = node(before, test_id="editor-position").text
         old_title = node(before, role="window", name="Editor").text
+        parts = picture_parts(before)
+        ids = {"window": node(before, role="window", name="Editor").id,
+               "text": node(before, test_id="editor-text").id,
+               "position": node(before, test_id="editor-position").id}
+        frames = run / "frames"
+        frames.mkdir()
+        os._request("screen.screenshot", {"path": str(frames / "before.png")})
+        screen = pictures.read(frames / "before.png")
 
-        started = os._request("trace.start", {"watch": watch, "interrupts": True})
-        os._request("input.key.type", {"text": args.char})
+        started = os._request("trace.start", {
+            "watch": watch, "interrupts": True,
+            # The whole screen: each part is cut out of it afterwards.
+            "frames": {"x": 0, "y": 0, "width": screen.width, "height": screen.height},
+        })
+        os._request("input.key.type", {"text": args.char})  # runs to the first frame after it
         deadline = time.monotonic() + args.timeout
-        shown = None
-        while time.monotonic() < deadline:
-            snapshot = os.snapshot()
-            value = node(snapshot, test_id="editor-text").value
-            position = node(snapshot, test_id="editor-position").text
-            title = node(snapshot, role="window", name="Editor").text
-            if value != old_text and position != old_position and title.startswith("*"):
-                shown = {"text": value, "title": title, "position": position}
-                break
-        if shown is None:
-            raise SystemExit("the Editor never showed the typed character")
         follower = Follower(os, programs)
         follower.read()
-        while not follower.editor_idle() and time.monotonic() < deadline:
-            os.snapshot()
+        while not follower.settled() and time.monotonic() < deadline:
+            os._request("screen.next_frame", {}, timeout=30)
             follower.read()
-        if not follower.editor_idle():
-            print("warning: the Editor had not gone idle when the trace stopped", file=sys.stderr)
+        if not follower.settled():
+            print("warning: the Editor had not gone idle, or the screen had not shown its last "
+                  "request, when the trace stopped", file=sys.stderr)
         os._request("trace.stop", {})
         raw_path = run / "trace.json"
-        os._request("trace.write", {"path": str(raw_path)}, timeout=120)
+        written = os._request("trace.write", {"path": str(raw_path), "frames": str(frames)},
+                              timeout=120)
+        snapshot = os.snapshot()
+        shown = {"text": node(snapshot, test_id="editor-text").value,
+                 "title": node(snapshot, role="window", name="Editor").text,
+                 "position": node(snapshot, test_id="editor-position").text}
+        if shown["text"] == old_text or shown["position"] == old_position or not shown["title"].startswith("*"):
+            raise SystemExit(f"the Editor never showed the typed character: {shown}")
     raw = json.loads(raw_path.read_text(encoding="utf-8"))
     run_info = {
         "typed": args.char,
         "before": {"text": old_text, "title": old_title, "position": old_position},
         "after": shown,
         "watching": started["watching"],
+        "nodes": ids,
+        "pictures": {"parts": parts, "frames": written.get("frames", 0)},
     }
     return raw, run_info
 
@@ -492,6 +557,10 @@ def convert(raw: dict, programs: dict[str, Program], header: dict) -> dict:
         elif kind == "switch":
             out.update(program="kernel", fn=None, ev="switch")
             out["from"] = event["from"]
+        elif kind == "swap":
+            out.update(program=None, fn=None, ev="swap")
+            if "frame" in event:
+                out["frame"] = event["frame"]
         else:
             out.update(program=None, fn=None, ev=kind, method=event.get("method"))
         if event.get("unwound"):
@@ -516,7 +585,10 @@ FIELDS = {
           "thread switch left do), irq (an interrupt or trap vectored: cause, the trap, syscall "
           "and OS_CALL service, and the program it interrupted), iret (the interrupted code "
           "resumed), switch (the current thread changed, from the thread in 'from'), request "
-          "(the driver's control request that let the guest run from here)",
+          "(the driver's control request that let the guest run from here), swap (the system "
+          "presented a frame: what it painted reached the screen)",
+    "frame": "on a swap, n in <part>-<n>.png next to the trace: the parts of the screen as "
+             "that frame showed them; <part>-before.png is before the key",
     "instr": "instructions retired since the trace started",
 }
 
@@ -587,6 +659,10 @@ def main(args) -> int:
             if args.raw:
                 args.raw.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(run / "trace.json", args.raw)
+            kept = run_info["pictures"]
+            folder = args.out.with_name(args.out.stem + ".frames")
+            keep_pictures(run / "frames", kept["frames"], kept["parts"], folder)
+            kept["folder"] = folder.name
 
     header = {
         "format": 1,

@@ -90,12 +90,18 @@ The emulator's own log of one stretch of a run, which `trace` reads. JSON with
 | Key | Holds |
 |---|---|
 | `started` | `retired` and `clock` when `trace.start` came |
-| `events` | `kind` (`enter`, `exit`, `irq`, `iret`, `switch`, `request`), `retired`, `clock`, `thread`, `space`, and by kind `pc`, `cause`, `trap`, `syscall`, `arg`, `from`, `method`, `unwound` |
+| `options` | what `trace.start` asked for: `watch`, `all`, `interrupts`, `limit`, `frames` |
+| `events` | `kind` (`enter`, `exit`, `irq`, `iret`, `switch`, `request`, `swap`), `retired`, `clock`, `thread`, `space`, and by kind `pc`, `cause`, `trap`, `syscall`, `arg`, `from`, `method`, `unwound`, `frame` |
 | `stacks` | each thread's call stack when the trace started: `thread` and `frames` of `space`, `pc`, `return` |
 | `spaces` | `space`, `text_base`, `text_sample`, to tell a process by its text |
 | `truncated` | whether the log hit its `limit` |
 
 `clock` is the timer clock: ticks << 8 plus 1/256ths of the current tick.
+
+A `swap` is a frame the guest presented. Given `"frames": {"x", "y", "width",
+"height"}`, `trace.start` keeps that part of the screen at each swap (up to 64),
+the swap's `frame` numbers it, and `trace.write` with `"frames": dir` writes the
+pictures there as `frame-<n>.png`.
 
 ## Trace: `trace`
 
@@ -106,15 +112,21 @@ What `trace` writes from that log, with every address named. JSON with
 |---|---|
 | `title`, `date` | what the run was and when |
 | `build` | each image's build stamp and time, and each repository's commit |
-| `run` | what the driver did and saw, as `before` and `after` |
+| `run` | what the driver did and saw: `before` and `after`, the DOM `nodes` it typed into and watched, and the `pictures` kept (`parts` of the screen, how many `frames`, the `folder`) |
 | `watched` | the functions logged: `fn`, `program`, `symbol`, `pc`, `file` |
 | `threads` | a label for each thread number |
 | `fields` | what each event key means |
-| `events` | one per line: `seq`, `clock`, `thread`, `program`, `fn`, `ev`, `instr`, and by `ev` `cause`, `trap`, `syscall`, `service`, `interrupted`, `from`, `method`, `unwound` |
+| `events` | one per line: `seq`, `clock`, `thread`, `program`, `fn`, `ev`, `instr`, and by `ev` `cause`, `trap`, `syscall`, `service`, `interrupted`, `from`, `method`, `unwound`, `frame` |
 
 `fn` is the function as the source names it: `namespace.function` for a
 function in a file with a namespace, `Type.method` for a method, the label for
 assembly. `instr` counts instructions from the start of the trace.
+
+Next to `<name>.json`, `<name>.frames/` holds each part of the screen in
+`run.pictures.parts` as the frames showed it: `<part>-before.png` before the
+key, and `<part>-<n>.png` for the swap whose `frame` is n. The parts are the
+Editor's `window` and the `taskbar`, PNGs with each row filtered against the
+one above.
 
 ## Benchmark table: `bench`
 

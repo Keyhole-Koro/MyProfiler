@@ -7,11 +7,12 @@ import json
 import sys
 import tempfile
 import unittest
+import zlib
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from myprofiler import bench, cli, compare, frames, report, runs, session, trace, uibench  # noqa: E402
+from myprofiler import bench, cli, compare, frames, pictures, report, runs, session, trace, uibench  # noqa: E402
 from myprofiler.bench import read_cases  # noqa: E402
 from myprofiler.images import Image, ImageSet, short_name  # noqa: E402
 from myprofiler.profile import Profile  # noqa: E402
@@ -539,6 +540,46 @@ class TracePrograms(unittest.TestCase):
             "  t2   irq      IRQ syscall OS_CALL REQUEST",
             "  t5   editor   runtime.next",
         ])
+
+    def test_a_swap_keeps_the_picture_it_names(self):
+        raw = {"spaces": [], "stacks": [], "truncated": False, "started": {"retired": 10},
+               "events": [{"kind": "swap", "space": 0, "clock": 5, "thread": 0, "retired": 15, "frame": 0},
+                          {"kind": "swap", "space": 0, "clock": 6, "thread": -1, "retired": 20}]}
+        document = trace.convert(raw, {"kernel": self.program}, {"run": {}})
+        self.assertEqual(document["events"], [
+            {"seq": 0, "clock": 5, "thread": 0, "program": None, "fn": None, "ev": "swap", "frame": 0, "instr": 5},
+            {"seq": 1, "clock": 6, "thread": -1, "program": None, "fn": None, "ev": "swap", "instr": 10},
+        ])
+
+
+def myemu_png(path: Path, rows: list[list[tuple[int, int, int]]]) -> None:
+    """A PNG as myemu writes one: 8-bit RGB, rows unfiltered, data stored."""
+    raw = b"".join(b"\0" + bytes(c for pixel in row for c in pixel) for row in rows)
+
+    def chunk(kind: bytes, body: bytes) -> bytes:
+        return len(body).to_bytes(4, "big") + kind + body + zlib.crc32(kind + body).to_bytes(4, "big")
+
+    header = len(rows[0]).to_bytes(4, "big") + len(rows).to_bytes(4, "big") + bytes([8, 2, 0, 0, 0])
+    path.write_bytes(pictures.SIGNATURE + chunk(b"IHDR", header)
+                     + chunk(b"IDAT", zlib.compress(raw, 0)) + chunk(b"IEND", b""))
+
+
+class PicturesTest(unittest.TestCase):
+    def test_a_part_of_a_screen_is_kept_smaller_with_its_pixels(self):
+        rows = [[(x, y, 9) for x in range(40)] for y in range(30)]
+        with tempfile.TemporaryDirectory() as temporary:
+            source, kept = Path(temporary) / "screen.png", Path(temporary) / "out" / "part.png"
+            myemu_png(source, rows)
+            screen = pictures.read(source)
+            self.assertEqual((screen.width, screen.height), (40, 30))
+            pictures.write(pictures.crop(screen, 35, 28, 10, 10), kept)
+            part = pictures.read(kept)
+            self.assertEqual((part.width, part.height), (5, 2))  # cut at the edges
+            self.assertEqual(part.rows, [bytes(c for x in range(35, 40) for c in (x, y, 9)) for y in (28, 29)])
+            whole = Path(temporary) / "whole.png"
+            pictures.write(screen, whole)
+            self.assertEqual(pictures.read(whole).rows, screen.rows)
+            self.assertLess(whole.stat().st_size, source.stat().st_size)
 
 
 if __name__ == "__main__":
