@@ -278,9 +278,20 @@ def copy_build(build: Path, run: Path) -> Path:
         target = run / path.relative_to(build)
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(path, target)
-    shutil.copyfile(build / "disk.img", run / "disk.img")
+    copy_sparse(build / "disk.img", run / "disk.img")
     return run
 
+
+def copy_sparse(source: Path, target: Path, block: int = 1 << 20) -> None:
+    """A copy of `source` that leaves its zero runs as holes. The disk image is 1 GiB of mostly nothing, and the
+    temporary directory a run copies it to may be in memory (tmpfs)."""
+    with open(source, "rb") as src, open(target, "wb") as dst:
+        while chunk := src.read(block):
+            if chunk.count(0) == len(chunk):
+                dst.seek(len(chunk), 1)
+            else:
+                dst.write(chunk)
+        dst.truncate(src.tell())
 
 
 def watch_list(programs: dict[str, Program]) -> list[tuple[Program, Function]]:

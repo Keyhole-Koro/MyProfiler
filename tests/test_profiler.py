@@ -582,5 +582,21 @@ class PicturesTest(unittest.TestCase):
             self.assertLess(whole.stat().st_size, source.stat().st_size)
 
 
+class CopyTest(unittest.TestCase):
+    def test_a_disk_image_is_copied_with_its_holes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source, target = Path(temporary) / "disk.img", Path(temporary) / "copy.img"
+            with open(source, "wb") as f:
+                f.write(b"MFS1")
+                f.seek(5 << 20)
+                f.write(b"end")
+                f.seek((8 << 20) - 1)
+                f.write(b"\0")
+            trace.copy_sparse(source, target, block=1 << 16)
+            self.assertEqual(target.read_bytes(), source.read_bytes())
+            self.assertEqual(target.stat().st_size, 8 << 20)
+            self.assertLess(target.stat().st_blocks * 512, 1 << 20)   # two blocks written, the rest holes
+
+
 if __name__ == "__main__":
     unittest.main()
